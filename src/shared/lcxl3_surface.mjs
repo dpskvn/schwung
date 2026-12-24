@@ -1,6 +1,6 @@
 /*
- * lcxl3_surface.mjs -- a Novation Launch Control XL 3 as Schwung's external
- * control surface.
+ * lcxl3_surface.mjs -- a Novation Launch Control XL 3, or a Launch Control 3,
+ * as Schwung's external control surface. The XL 3 first:
  *
  *   encoders   three rows of eight = three of the module's pages, each the
  *              page Move shows on its own eight knobs
@@ -11,6 +11,14 @@
  *   faders     1-4 slot volume | 5, 6 the slot's Send A / B (Shift: Return A /
  *              B) | 7 the slot's pan | 8 the master filter
  *   Shift+turn shows a parameter without changing it
+ *
+ * The Launch Control 3 (`device: "lc3"`) is the same protocol on a smaller
+ * panel: two rows, no faders, no bottom row. Its rows are two pages, and its
+ * Mixer is on the ENCODERS, in the device's own DAW Mixer mode (Function
+ * switches between the two):
+ *   top row    slot 1-4 volume | slot 1-4 pan
+ *   bottom row slot 1-4 Send A | slot 1-4 Send B
+ *   buttons    mute slots 1-4 | solo slots 1-4
  *
  * What it drives -- focus, pages, knob feel, presence, Mixer -- is every
  * surface's (surface_core.mjs, e16_mixer.mjs). Its LAYOUT is its own: the
@@ -32,11 +40,11 @@
  *
  * Pure: every host call is injected, so tests/host drives the whole path.
  */
-import * as lc from "./lcxl3_protocol.mjs";
+import * as P from "./lcxl3_protocol.mjs";
 import { createSysexAssembler, createPresence, createFocus, createBinding, createKnobFeel } from "./surface_core.mjs";
 import { abbrev4, applyTurn, moduleRgb, RING_MAX, ringAmount } from "./e16_view.mjs";
 import { setOrdinal, shapeSignature } from "./e16_map.mjs";
-import { createMixer } from "./e16_mixer.mjs";
+import { createMixer, MIXER_ROW_RGB } from "./e16_mixer.mjs";
 import { isChoice, moduleNameFor, panLabel, controlsText } from "./layout_common.mjs";
 import { displayValue } from "./param_pages/render_page_movy.mjs";
 import { ENUM_DELTA_DIV } from "./knob_engine.mjs";
@@ -66,6 +74,10 @@ export const FADER_REST_MS = 300;
 export const ROW_VISIT_MS = 500;
 /* A Shift whose release was lost would leave every knob dead. */
 export const SHIFT_MAX_MS = 10000;
+/* Function pressed and no mode report this long after: switch it ourselves.
+ * On the LC3 tried the press alone changed nothing; a device that switches by
+ * itself reports at once, and is then left to it. */
+export const FUNCTION_WAIT_MS = 150;
 
 /*
  * KNOB FEEL. NOT MEASURED: how many ticks one rotation sends is unknown, so
@@ -89,7 +101,7 @@ function cut(s, max) { while (s.length && !fits(s, max)) s = s.slice(0, -1); ret
 /* Trimmed from the MIDDLE: "Osc 1 Filter Env" and "Osc 2 Filter Env" differ at
  * one end and "Filter Attack" / "Filter Decay" at the other. */
 export function fitName(name, max) {
-    const s = lc.ascii(name).trim(), w = max || LINE_COST;
+    const s = P.ascii(name).trim(), w = max || LINE_COST;
     if (fits(s, w)) return s;
     for (let keep = s.length - 1; keep > 2; keep--) {
         const head = Math.ceil(keep / 2);
@@ -101,8 +113,8 @@ export function fitName(name, max) {
 
 /* "S1 OB-Xd: Filter". The module gives way first: the page is what changes. */
 export function fitTitle(slot, module, page) {
-    const pre = "S" + (slot + 1) + " ", pg = lc.ascii(page).trim();
-    let mod = lc.ascii(module).trim();
+    const pre = "S" + (slot + 1) + " ", pg = P.ascii(page).trim();
+    let mod = P.ascii(module).trim();
     const join = () => pre + mod + (pg ? (mod ? ": " : "") + pg : "");
     while (mod.length > 4 && !fits(join(), TITLE_COST)) mod = mod.slice(0, -1).trimEnd();
     return cut(join(), TITLE_COST);
@@ -111,11 +123,31 @@ export function fitTitle(slot, module, page) {
 /* An amount from zero gets a bar; a choice, a unit or a bipolar value is
  * clearer as words. */
 export function valueText(cell, meta) {
-    const v = lc.ascii(displayValue(cell.value, meta || cell.meta || {}));
+    const v = P.ascii(displayValue(cell.value, meta || cell.meta || {}));
     if (isChoice(cell.meta) || cell.bipolar || !/^\d+(\.\d+)?%?$/.test(v)) return fitName(v);
     const n = Math.round(ringAmount(cell) / RING_MAX * 8);
-    const bar = lc.BOX_FULL.repeat(n) + lc.BOX_EMPTY.repeat(8 - n) + " " + v;
+    const bar = P.BOX_FULL.repeat(n) + P.BOX_EMPTY.repeat(8 - n) + " " + v;
     return fits(bar, LINE_COST) ? bar : fitName(v);
+}
+
+/* The same bar for a Mixer amount, 0..1. */
+export function amountText(f, v) {
+    if (f === null) return "--";
+    const n = Math.round(Math.max(0, Math.min(1, f)) * 8);
+    const bar = P.BOX_FULL.repeat(n) + P.BOX_EMPTY.repeat(8 - n) + " " + P.ascii(v);
+    return fits(bar, LINE_COST) ? bar : fitName(v);
+}
+
+/*
+ * THE LC3'S MIXER: encoder -> the Mixer control it drives (e16_mixer's 4x4
+ * index, and `alt` for pan). Top row volume then pan, bottom row the sends.
+ */
+export function lc3MixTarget(enc) {
+    const r = Math.floor(enc / 8), c = enc % 8, s = c % 4;
+    if (r === 0) return c < 4 ? { enc: s, alt: false, slot: s, kind: "vol", name: "Slot " + (s + 1) + " Volume", short: "Vol" + (s + 1) }
+                              : { enc: s, alt: true, slot: s, kind: "pan", name: "Slot " + (s + 1) + " Pan", short: "Pan" + (s + 1) };
+    return c < 4 ? { enc: 4 + s, alt: false, slot: s, kind: "send", name: "Slot " + (s + 1) + " Send A", short: "SdA" + (s + 1) }
+                 : { enc: 8 + s, alt: false, slot: s, kind: "send", name: "Slot " + (s + 1) + " Send B", short: "SdB" + (s + 1) };
 }
 
 /* ---- colours (0-127) ---- */
@@ -133,7 +165,7 @@ const dim = (c) => ({ r: Math.round(c.r / 6), g: Math.round(c.g / 6), b: Math.ro
  * device that may hold anything (just connected, or back from a custom mode).
  * A target's `show` goes out only once all its text has.
  */
-function createWriter() {
+function createWriter(lc) {
     const want = new Map();       /* key -> { sig, bytes, target } */
     const shown = new Map();
     const dirty = new Set();
@@ -188,6 +220,9 @@ function createWriter() {
 
 export function createLcxl3Surface(io) {
     const o = io || {};
+    const lc = P.protocolFor(o.device || "lcxl3");
+    const L = lc.LAYOUT;
+    const tag = L.id + ": ";
     const now = o.now || (() => Date.now());
     /* (packets, cable) -> false when refused: retry. */
     const send = o.send || (() => false);
@@ -201,10 +236,10 @@ export function createLcxl3Surface(io) {
     const feel = createKnobFeel({ encoders: lc.ENC_COUNT, pulseCurve,
                                   pulsesPerDetentOf: o.pulsesPerDetentOf || (() => DEFAULT_PULSES_PER_DETENT) });
     const mixer = o.mixer ? createMixer(o.mixer) : null;
-    const writer = createWriter();
+    const writer = createWriter(lc);
 
     const jobs = new Set();       /* parts of the screen owed a redraw */
-    const views = [null, null, null];   /* what each row was last drawn from */
+    const views = new Array(lc.ROWS).fill(null);   /* what each row was last drawn from */
     let shape = "", mixSig = "";  /* ...and the module, and the Mixer */
     let polledAt = -Infinity;
     let mode = null;              /* the device's report; null until it answers */
@@ -217,6 +252,7 @@ export function createLcxl3Surface(io) {
     let turnedAt = -Infinity, visitedAt = -Infinity, restatedAt = -Infinity, mixedAt = -Infinity;
     let mixerLoaded = false;
     let shiftAt = null;           /* when Shift was last heard of while down */
+    let functionPress = null;     /* { at, mode }: Function pressed, waiting for a report */
 
     const cable = () => { const c = cablesOf(); return c[cableAt % c.length]; };
     const presence = createPresence({
@@ -232,6 +268,8 @@ export function createLcxl3Surface(io) {
     });
     const heard = (t) => presence.onSysex([], t);
     const active = () => presence.enabled && presence.present && lc.isDawMode(mode);
+    /* The LC3 in DAW Mixer mode: the encoders are the Mixer's. */
+    const mixing = () => !!(L.mixerOnEncoders && mixer && mode === lc.MODE_MIXER);
 
     /* ---- pages: three at a time, so a page always lands on the same row ---- */
     const pageCount = () => binding.knobPages().length;
@@ -255,8 +293,37 @@ export function createLcxl3Surface(io) {
         writer.led(t, !cell ? OFF : cell.readOnly ? dim(ROW_RGB[r]) : ROW_RGB[r]);
     }
 
+    /* The LC3's Mixer, one encoder: what Move's slot holds, as a reading. */
+    function mixTitle(tg) {
+        const tr = mixer.tracks[tg.slot];
+        return "Mixer" + (tr && tr.soloed ? ": S" + (tg.slot + 1) + " solo" : tr && tr.muted ? ": S" + (tg.slot + 1) + " muted" : "");
+    }
+    function mixValue(tg) {
+        const f = mixer.fraction(tg.enc, tg.alt);
+        if (tg.kind === "pan") return f === null ? "--" : panLabel(f * 2 - 1);
+        const v = mixer.cell(tg.enc).value;
+        return amountText(f, tg.kind === "vol" && v && v !== "-inf" ? v + " dB" : v);
+    }
+    function mixEncoder(enc) {
+        const tg = lc3MixTarget(enc), t = lc.ENC_CC + enc;
+        writer.config(t, lc.DISPLAY_READING);
+        writer.text(t, 2, mixValue(tg));
+        writer.text(t, 1, tg.name);
+        writer.text(t, 0, mixTitle(tg));
+        const rgb = MIXER_ROW_RGB[Math.floor(tg.enc / 4)];
+        writer.led(t, tg.kind === "pan" ? dim(rgb) : rgb);
+    }
+
     function idle() {
         const t = lc.TARGET_IDLE;
+        if (mixing()) {
+            const base = row * lc.ENC_PER_ROW;
+            let changed = writer.config(t, lc.DISPLAY_NAMES);
+            changed = writer.text(t, 0, "Mixer: slots 1-4") || changed;
+            for (let c = 0; c < lc.ENC_PER_ROW; c++) changed = writer.text(t, c + 1, lc3MixTarget(base + c).short) || changed;
+            if (changed) writer.show(t);
+            return;
+        }
         const empty = focus.components().length === 0;
         const state = empty ? "ok" : binding.controls();
         let view = state === "ok" && !empty ? rowView(row) : null;
@@ -275,12 +342,21 @@ export function createLcxl3Surface(io) {
 
     function buttons() {
         const comps = focus.components(), chain = chainOf(), from = shiftAt !== null ? 8 : 0;
+        if (mixing()) {
+            for (let s = 0; s < 4; s++) {
+                const tr = mixer.tracks[s];
+                writer.led(lc.BTN_TOP_CC + s, !tr ? OFF : tr.muted ? MUTE_ON : MUTE_OFF);
+                writer.led(lc.BTN_TOP_CC + 4 + s, !tr ? OFF : tr.soloed ? SOLO_ON : SOLO_OFF);
+            }
+            for (const cc of [lc.CC_PAGE_UP, lc.CC_PAGE_DOWN, lc.CC_TRACK_LEFT, lc.CC_TRACK_RIGHT]) writer.led(cc, OFF);
+            return;
+        }
         for (let i = 0; i < 8; i++) {
             const c = comps[from + i];
             const rgb = c ? moduleRgb(setOrdinal(chain, focus.slot, c.component)) : OFF;
             writer.led(lc.BTN_TOP_CC + i, c && c.component !== focus.component ? dim(rgb) : rgb);
         }
-        for (let s = 0; s < 4; s++) {
+        for (let s = 0; L.bottomRow && s < 4; s++) {
             const tr = mixer ? mixer.tracks[s] : null;
             writer.led(lc.BTN_BOTTOM_CC + s, !tr ? OFF : tr.muted ? MUTE_ON : MUTE_OFF);
             writer.led(lc.BTN_BOTTOM_CC + 4 + s, !tr ? OFF : tr.soloed ? SOLO_ON : SOLO_OFF);
@@ -294,6 +370,11 @@ export function createLcxl3Surface(io) {
     const titleOf = (v) => fitTitle(focus.slot, moduleName(), v.headers[0] ? v.headers[0].name : "");
 
     function drawRow(r) {
+        if (mixing()) {
+            views[r] = null;
+            for (let c = 0; c < lc.ENC_PER_ROW; c++) mixEncoder(r * lc.ENC_PER_ROW + c);
+            return;
+        }
         const v = focus.components().length ? rowView(r) : { cells: [], headers: [] };
         const title = titleOf(v);
         views[r] = v;
@@ -301,13 +382,11 @@ export function createLcxl3Surface(io) {
     }
 
     /* JOBS: one a tick, so a redraw never holds a frame of Move's screen. */
-    const JOBS = {
-        idle,
-        row0: () => drawRow(0), row1: () => drawRow(1), row2: () => drawRow(2),
-        buttons,
-        faders: () => { for (let i = 0; i < lc.FADERS; i++) faderText(i); },
-    };
-    function redraw(...which) { for (const j of which.length ? which : Object.keys(JOBS)) jobs.add(j); }
+    const JOBS = { idle };
+    for (let r = 0; r < lc.ROWS; r++) JOBS["row" + r] = () => drawRow(r);
+    JOBS.buttons = buttons;
+    if (lc.FADERS) JOBS.faders = () => { for (let i = 0; i < lc.FADERS; i++) faderText(i); };
+    function redraw(...which) { for (const j of which.length ? which : Object.keys(JOBS)) if (JOBS[j]) jobs.add(j); }
 
     /* What changed that no hand here caused: the chain, the plan (a visible_if
      * page, a contract that arrived), a value, the Mixer. */
@@ -319,6 +398,11 @@ export function createLcxl3Surface(io) {
         const sig = shapeSignature(chainOf()) + "|" + moduleName() + "|" + binding.controls() + "|" +
             (ctl && ctl.pages ? ctl.pages.map((p) => p.name + (p.keys || []).join()).join(";") : "");
         if (sig !== shape) { shape = sig; redraw(); return; }
+        if (mixing()) {
+            const m = JSON.stringify([mixer.tracks, mixer.returns]);
+            if (m !== mixSig) { mixSig = m; redraw("buttons", ...Object.keys(JOBS).filter((j) => j.startsWith("row"))); }
+            return;
+        }
         for (let r = 0; r < lc.ROWS; r++) {
             const v = views[r];
             if (!v || jobs.has("row" + r)) continue;
@@ -344,8 +428,19 @@ export function createLcxl3Surface(io) {
 
     /* ---- encoders ---- */
 
+    function mixTurn(enc, ticks, t) {
+        const tg = lc3MixTarget(enc), r = Math.floor(enc / lc.ENC_PER_ROW);
+        turnedAt = t;
+        if (shiftAt !== null) { shiftAt = t; overlay(mixTitle(tg), tg.name, mixValue(tg)); return; }
+        if (r !== row) { row = r; redraw("idle"); }
+        hot = lc.ENC_CC + enc;
+        feel.begin(enc, t);
+        if (feel.mixerTurn(mixer, tg.enc, feel.detents(enc, ticks), tg.alt, t)) mixEncoder(enc);
+    }
+
     function turn(enc, ticks, t) {
         if (!ticks) return;
+        if (mixing()) { mixTurn(enc, ticks, t); return; }
         const r = Math.floor(enc / lc.ENC_PER_ROW), c = enc % lc.ENC_PER_ROW;
         const view = rowView(r), cell = view.cells[c], ctl = binding.controller;
         if (!cell || !ctl || focus.components().length === 0) return;
@@ -417,6 +512,17 @@ export function createLcxl3Surface(io) {
 
     function button(cc, t) {
         const comps = focus.components();
+        if (L.functionCc !== null && cc === L.functionCc) { functionPress = { at: t, mode }; return; }
+        if (mixing()) {
+            if (cc >= lc.BTN_TOP_CC && cc < lc.BTN_TOP_CC + 8) {
+                const i = cc - lc.BTN_TOP_CC, s = i % 4, solo = i >= 4;
+                mixer.push(s, solo);
+                const tr = mixer.tracks[s];
+                overlay("Mixer", "Slot " + (s + 1), solo ? (tr.soloed ? "Solo on" : "Solo off") : tr.muted ? "Muted" : "Unmuted");
+                redraw("buttons", ...Object.keys(JOBS).filter((j) => j.startsWith("row")));
+            }
+            return;
+        }
         if (cc === lc.CC_PAGE_UP || cc === lc.CC_PAGE_DOWN) {
             const to = Math.max(0, Math.min(lastBank(), bank() + (cc === lc.CC_PAGE_UP ? -lc.ROWS : lc.ROWS)));
             if (pageCount() && focus.setPage(to)) row = 0;
@@ -440,16 +546,28 @@ export function createLcxl3Surface(io) {
 
     const asm = createSysexAssembler({
         onMessage: (body) => {
-            if (!presence.enabled || !lc.isIdentityReply(body)) return;
-            if (sysex !== true) log("lcxl3: SysEx works on cable " + cable() + ": names and values will show");
+            if (!presence.enabled) return;
+            const fam = lc.identityFamily(body);
+            if (fam === null) return;
+            if (fam !== L.family) {
+                const other = Object.values(P.LAYOUTS).find((x) => x.family === fam);
+                if (other) log(tag + "this is a " + other.name + ", not an " + L.name + ": choose " + other.name + " under Surfaces");
+                return;
+            }
+            if (sysex !== true) log(tag + "SysEx works on cable " + cable() + ": names and values will show");
             sysex = true;
         },
     });
 
     function onMode(m, t) {
         heard(t);
-        if (m !== mode) log("lcxl3: mode " + m + (lc.isDawMode(m) ? "" : " (the user's own: left alone)"));
+        if (m !== mode) log(tag + "mode " + m + (lc.isDawMode(m) ? "" : " (the user's own: left alone)"));
+        /* The LC3 between Control and Mixer: every reading on the device
+         * changes meaning, and what the device kept of ours is unknown. */
+        const swap = L.mixerOnEncoders && m !== mode && lc.isDawMode(m) && lc.isDawMode(mode);
         mode = m;
+        functionPress = null;
+        if (swap) { row = 0; hot = null; mixSig = ""; writer.forget(); redraw(); }
     }
 
     function feedMidi(data) {
@@ -514,19 +632,28 @@ export function createLcxl3Surface(io) {
             if (presence.enabled && !presence.present && !wasPresent) cableAt++;
             return send(packets, cable());
         });
-        if (wasPresent && !presence.present) { mode = null; log("lcxl3: gone"); }
+        if (wasPresent && !presence.present) { mode = null; log(tag + "gone"); }
         const on = active();
         if (on !== wasActive) {
             wasActive = on;
-            if (on) { log("lcxl3: connected on cable " + cable()); connected(t); }
+            if (on) { log(tag + "connected on cable " + cable()); connected(t); }
         }
         if (!on) return;
 
         if (sysex === null && t - connectedAt >= SYSEX_WAIT_MS) {
             sysex = false;
-            log("lcxl3: NO SysEx reply on cable " + cable() + ": controls work, but names, values and colours will not show");
+            log(tag + "NO SysEx reply on cable " + cable() + ": controls work, but names, values and colours will not show");
         }
         if (shiftAt !== null && t - shiftAt >= SHIFT_MAX_MS) { shiftAt = null; redraw("buttons", "faders"); }
+        if (functionPress && t - functionPress.at >= FUNCTION_WAIT_MS) {
+            const was = functionPress.mode;
+            functionPress = null;
+            if (was === mode && lc.isDawMode(mode)) {
+                const to = mode === lc.MODE_MIXER ? lc.MODE_CONTROL : lc.MODE_MIXER;
+                log(tag + "Function: " + (to === lc.MODE_MIXER ? "Mixer" : "Control"));
+                send(lc.packetize(lc.modeMsg(to)), cable());
+            }
+        }
         if (focus.poll()) row = 0;
         binding.sync(lc.ROWS);
         const ctl = binding.controller;

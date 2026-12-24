@@ -628,8 +628,8 @@ export const SHORTCUTS_PARAMS = [
  */
 /* A row that only means something with a remote surface (E16, EC4) chosen. */
 const SURFACE_ON = { param: "external_surface", not_equals: "0" };
-/* ...and one whose knobs are the shared 4x4 layouts' (E16, EC4). The LCXL3 has
- * 24 encoders, faders and buttons, and one layout of its own. */
+/* ...and one whose knobs are the shared 4x4 layouts' (E16, EC4). The LCXL3 and
+ * the LC3 have rows of encoders that do not push, and one layout of their own. */
 const SURFACE_HAS_NAV = { param: "external_surface", any_of: ["1", "2"] };
 
 export const SURFACES_PARAMS = [
@@ -663,7 +663,7 @@ export const SURFACES_PARAMS = [
     /* "Surface", not "Ext Surface": the row lives on the Surfaces page, so
      * "Ext" said nothing -- and it cost the 2px "CC Only" needs. */
     { key: "external_surface", name: "Surface", type: "enum",
-      options: ["CC Only", "E16", "EC4", "LCXL3"], short_options: ["CC", "E16", "EC4", "LC3"], default: 0 },
+      options: ["CC Only", "E16", "EC4", "LCXL3", "LC3"], short_options: ["CC", "E16", "EC4", "XL3", "LC3"], default: 0 },
     /*
      * Does the surface mirror Move's screen, or hold its own focus?
      *

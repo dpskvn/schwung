@@ -2,8 +2,8 @@
 #define LCXL3_CLAIM_H
 
 /*
- * What a Novation Launch Control XL 3 in DAW mode owns on the wire, and on
- * which USB-MIDI cables it may arrive.
+ * What a Novation Launch Control XL 3, or a Launch Control 3, in DAW mode owns
+ * on the wire, and on which USB-MIDI cables it may arrive.
  *
  * Same contract as e16_claim.h: the shim publishes a claimed message to the
  * shadow UI and swallows it from Move, and everything else on the port falls
@@ -11,9 +11,10 @@
  * src/shared/lcxl3_protocol.mjs claims() is the same predicate in JS;
  * tests/host/test_lcxl3_claim.sh compares them over every input.
  *
- * The messages (Novation's programmer's reference, v1.0):
- *   ch 16  faders CC 5-12, encoders CC 13-36 (absolute) / 77-100 (relative)
- *   ch 1   buttons
+ * The messages (Novation's programmer's references: XL 3 v1.0, LC3 v1.1):
+ *   ch 16  faders CC 5-12, encoders CC 13-36 (absolute) / 77-100 (relative);
+ *          the LC3 has no faders and two rows: CC 13-28 / 77-92
+ *   ch 1   buttons; the LC3 has one row (37-44), the arrows and Function (66)
  *   ch 7   mode report, Shift, and confirmations of the settings we send
  *   9F/8F  notes 11-12: the echo of "enter DAW mode"
  */
@@ -22,6 +23,7 @@
 #define SURFACE_CLAIM_NONE  0
 #define SURFACE_CLAIM_E16   1   /* E16 and EC4: e16_claim.h */
 #define SURFACE_CLAIM_LCXL3 2
+#define SURFACE_CLAIM_LC3   3
 
 static inline int lcxl3_claims_msg(int surface_active, int status, int d1) {
     if (!surface_active) return 0;
@@ -37,16 +39,32 @@ static inline int lcxl3_claims_msg(int surface_active, int status, int d1) {
     }
 }
 
+/* The Launch Control 3: the XL 3's map without its faders, bottom row,
+ * third encoder row and transport buttons (measured by a tester, 2026-12-24). */
+static inline int lc3_claims_msg(int surface_active, int status, int d1) {
+    if (!surface_active) return 0;
+    switch (status) {
+    case 0xBF: return (d1 >= 13 && d1 <= 28) || (d1 >= 77 && d1 <= 92);
+    case 0xB0: return (d1 >= 37 && d1 <= 44) || d1 == 66 ||
+                      d1 == 102 || d1 == 103 || d1 == 106 || d1 == 107;
+    case 0xB6: return d1 == 30 || d1 == 31 || d1 == 63 || (d1 >= 69 && d1 <= 73);
+    case 0x9F:
+    case 0x8F: return d1 == 11 || d1 == 12;
+    default:   return 0;
+    }
+}
+
 /*
  * Cable 2 is Move's external port and every other surface's only cable. The
- * LCXL3 has several USB-MIDI ports and DAW mode is on the SECOND, which may
- * reach the mailbox as the next cable along. On the one device tried it came in
- * on cable 2; cable 3 is taken too in case another differs.
+ * Novation devices have several USB-MIDI ports and DAW mode is on the SECOND,
+ * which may reach the mailbox as the next cable along. On the one XL 3 tried it
+ * came in on cable 2; cable 3 is taken too in case another differs.
  * Never cable 0 (Move's own controls), 14 or 15 (system, SPI protocol).
  */
 static inline int surface_cable_ok(int claim, int cable) {
     if (claim == SURFACE_CLAIM_NONE) return 0;
-    return cable == 2 || (claim == SURFACE_CLAIM_LCXL3 && cable == 3);
+    return cable == 2 ||
+           ((claim == SURFACE_CLAIM_LCXL3 || claim == SURFACE_CLAIM_LC3) && cable == 3);
 }
 
 #endif /* LCXL3_CLAIM_H */

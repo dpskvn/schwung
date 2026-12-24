@@ -9196,6 +9196,8 @@ static void shim_post_transfer(void *ctx, uint8_t *shadow, const uint8_t *hw, in
                 shadow_ui_midi_publish(e_head, st, e_d1, e_d2);
             } else if (shadow_control->external_surface == SURFACE_CLAIM_LCXL3
                            ? lcxl3_claims_msg(1, st, e_d1)
+                           : shadow_control->external_surface == SURFACE_CLAIM_LC3
+                           ? lc3_claims_msg(1, st, e_d1)
                            : e16_claims_msg(1, st, e_d1)) {
                 shadow_ui_midi_publish(e_head, st, e_d1, e_d2);
                 /* BOTH BUFFERS. `continue` alone skips only OUR dispatch and

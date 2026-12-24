@@ -166,7 +166,8 @@ import { createEc4Surface, DEFAULT_SETUP as EC4_DEFAULT_SETUP,
     from '/data/UserData/schwung/shared/ec4_surface.mjs';
 import { createLcxl3Surface, DEFAULT_PULSES_PER_DETENT as LCXL3_DEFAULT_PULSES }
     from '/data/UserData/schwung/shared/lcxl3_surface.mjs';
-import { claims as lcxl3Claims } from '/data/UserData/schwung/shared/lcxl3_protocol.mjs';
+import { claims as lcxl3Claims, protocolFor as lcxl3ProtocolFor } from '/data/UserData/schwung/shared/lcxl3_protocol.mjs';
+const lc3Claims = lcxl3ProtocolFor("lc3").claims;
 import { createController as createPageController }
     from '/data/UserData/schwung/shared/param_pages/page_controller.mjs';
 import {
@@ -13399,28 +13400,39 @@ const lcxl3Cable = armedFileNumber("lcxl3_cable", (t) => parseInt(t, 10),
 const lcxl3KnobScale = armedFileNumber("lcxl3_knob_scale", parseFloat,
     (n) => n > 0 && n <= 32, LCXL3_DEFAULT_PULSES);
 
-const lcxl3Surface = createLcxl3Surface({
-    now: () => Date.now(),
-    cablesOf: () => (lcxl3Cable() ? [lcxl3Cable()] : [2, 3]),
-    send: (packets, cable) => {
-        if (cable === 2) return typeof move_midi_external_send === "function" && move_midi_external_send(packets);
-        return typeof move_midi_cable_send === "function" && move_midi_cable_send(cable, packets);
-    },
-    chainOf: e16ChainShape,
-    followFocusOf: e16FollowFocus,
-    moduleNameOf: (id) => getModuleDisplayName(id),
-    pulsesPerDetentOf: lcxl3KnobScale,
-    log: (line) => console.log(line),
-    makeController: (focus) => createPageController({
-        getParam: (key) => surfaceGetParam(focus.slot, key),
-        setParam: (key, value) => surfaceSetParam(focus.slot, key, value),
-    }),
-    mixer: surfaceMixerIo,
-});
+/* The XL 3 and the Launch Control 3 (Surface = LC3) are one surface on two
+ * panels; each has its own cable and knob-scale files ("lc3_cable", ...). */
+function makeLcxl3Surface(device, cableOf, scaleOf) {
+    return createLcxl3Surface({
+        device,
+        now: () => Date.now(),
+        cablesOf: () => (cableOf() ? [cableOf()] : [2, 3]),
+        send: (packets, cable) => {
+            if (cable === 2) return typeof move_midi_external_send === "function" && move_midi_external_send(packets);
+            return typeof move_midi_cable_send === "function" && move_midi_cable_send(cable, packets);
+        },
+        chainOf: e16ChainShape,
+        followFocusOf: e16FollowFocus,
+        moduleNameOf: (id) => getModuleDisplayName(id),
+        pulsesPerDetentOf: scaleOf,
+        log: (line) => console.log(line),
+        makeController: (focus) => createPageController({
+            getParam: (key) => surfaceGetParam(focus.slot, key),
+            setParam: (key, value) => surfaceSetParam(focus.slot, key, value),
+        }),
+        mixer: surfaceMixerIo,
+    });
+}
+const lcxl3Surface = makeLcxl3Surface("lcxl3", lcxl3Cable, lcxl3KnobScale);
+const lc3Cable = armedFileNumber("lc3_cable", (t) => parseInt(t, 10),
+    (n) => n === 2 || n === 3, 0);
+const lc3KnobScale = armedFileNumber("lc3_knob_scale", parseFloat,
+    (n) => n > 0 && n <= 32, LCXL3_DEFAULT_PULSES);
+const lc3Surface = makeLcxl3Surface("lc3", lc3Cable, lc3KnobScale);
 
 /*
  * EVERY SURFACE, indexed by Ext Surface - 1 (1 = OXI E16, 2 = Faderfox EC4,
- * 3 = Novation LCXL3).
+ * 3 = Novation LCXL3, 4 = Novation Launch Control 3).
  * One device at a time -- both read the same claimed CCs (e16_claim.h) -- but
  * every surface is fed and ticked: a disabled one gates itself, and still owes
  * its goodbye (the E16's EXIT, the EC4's names) after being switched off.
@@ -13428,7 +13440,7 @@ const lcxl3Surface = createLcxl3Surface({
  * early callers (setSlotParam during init) must not trip their TDZ.
  */
 function externalSurfaces() {
-    return [e16Surface, ec4Surface, lcxl3Surface];
+    return [e16Surface, ec4Surface, lcxl3Surface, lc3Surface];
 }
 
 function setExternalSurfaceFollow(v) {
@@ -13467,9 +13479,9 @@ function e16FollowFocus() {
 }
 
 function setExternalSurfaceMode(v) {
-    /* 1 = OXI E16, 2 = Faderfox EC4, 3 = Novation LCXL3. One device at a
-     * time: Move's USB-A takes one. */
-    const mode = (v === 1 || v === 2 || v === 3) ? v : 0;
+    /* 1 = OXI E16, 2 = Faderfox EC4, 3 = Novation LCXL3, 4 = Novation Launch
+     * Control 3. One device at a time: Move's USB-A takes one. */
+    const mode = (v === 1 || v === 2 || v === 3 || v === 4) ? v : 0;
     if (mode === externalSurfaceMode) return;
     externalSurfaceMode = mode;
     /* EXIT is sent from here, once, or the device is left blank with the
@@ -22905,8 +22917,9 @@ let moduleSurfaceOwned = 0;
  * and returns early when unchanged, so a per-tick restate is a byte compare. */
 function reconcileExternalSurface() {
     if (typeof host_external_surface !== "function") return;
-    /* Whose messages the shim claims: the E16 / EC4 map or the LCXL3's. */
-    host_external_surface(externalSurfaceMode === 3 ? 2 : externalSurfaceMode ? 1 : 0);
+    /* Whose messages the shim claims: the E16 / EC4 map, the LCXL3's or the
+     * LC3's (lcxl3_claim.h SURFACE_CLAIM_*). */
+    host_external_surface(externalSurfaceMode === 4 ? 3 : externalSurfaceMode === 3 ? 2 : externalSurfaceMode ? 1 : 0);
 }
 
 /*
@@ -32137,6 +32150,7 @@ globalThis.onMidiMessageExternal = function(data) {
      * encoders: CC 1-16 on channel 1 -- e16_claim.h, the EC4 uses the same). */
     if (data && data.length >= 3 && (data[0] & 0xF0) === 0xB0) {
         const claimed = externalSurfaceMode === 3 ? lcxl3Claims(data[0], data[1])
+            : externalSurfaceMode === 4 ? lc3Claims(data[0], data[1])
             : externalSurfaceMode !== 0 && (data[0] & 0x0F) === 0 && data[1] >= 1 && data[1] <= 16;
         try { ccMap.feed(data[0], data[1], data[2], claimed); } catch (e) {}
     }

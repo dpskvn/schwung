@@ -682,7 +682,8 @@ typedef struct shadow_control_t {
      * attached behaves exactly as before.
      *
      * The value says WHOSE messages are claimed: 1 = the E16 and EC4's map
-     * (e16_claim.h), 2 = the Launch Control XL 3's (lcxl3_claim.h).
+     * (e16_claim.h), 2 = the Launch Control XL 3's, 3 = the Launch Control 3's
+     * (lcxl3_claim.h).
      *
      * APPENDED (after main's own run of appended fields), for the reason
      * stated on speaker_eq_mode.

@@ -1,6 +1,8 @@
-# Novation Launch Control XL 3 as an external surface
+# Novation Launch Control XL 3 (and Launch Control 3) as an external surface
 
-Global Settings → Surfaces → **Surface = LCXL3**. Code:
+Global Settings → Surfaces → **Surface = LCXL3**, or **LC3** for the smaller
+Launch Control 3 (see [The Launch Control 3](#the-launch-control-3) at the end).
+Code:
 `src/shared/lcxl3_surface.mjs` (the surface), `src/shared/lcxl3_protocol.mjs`
 (the wire), `src/host/lcxl3_claim.h` (what the shim takes from the port).
 
@@ -112,3 +114,48 @@ node tools/lcxl3/desk_test.mjs /tmp/lcxl3_midi 600
 
 runs the shipped surface and page controller against a real LCXL3 on a Mac,
 with captured module contracts, and logs every parameter written.
+
+## The Launch Control 3
+
+Surface = **LC3**. The same surface code (`createLcxl3Surface({ device: "lc3" })`)
+on a smaller panel: the protocol is the XL 3's, and `lcxl3_protocol.mjs`
+`LAYOUTS` holds what differs. **Nobody working on Schwung has one**: everything
+below was measured by one tester, with a Web MIDI probe page (kept out of the
+repo), over USB to a Windows PC on 2026-12-24. Behaviour on Move's USB-A port is
+not yet known.
+
+| LC3 | Schwung, DAW Control | Schwung, DAW Mixer |
+|---|---|---|
+| Encoder rows 1-2 | Two of the module's pages | Top: slot 1-4 volume, slot 1-4 pan. Bottom: slot 1-4 Send A, Send B |
+| Page up / down | Previous / next two pages | -- |
+| Track left / right | Previous / next slot | -- |
+| The 8 buttons | The slot's modules (Shift: the 9th on) | 1-4 mute slots, 5-8 solo slots |
+| Function | Switch to DAW Mixer | Switch back to DAW Control |
+| Shift + encoder | Shows the value without changing it | the same |
+
+Measured by the probe (the second run; the first never selected DAW Control,
+and most of its oddities came from that):
+
+- SysEx header `F0 00 20 29 02 16`; identity family **57h** (the XL 3's is 48h).
+  An LC3 surface that hears an XL 3's identity, or the reverse, says so in the
+  log rather than believing SysEx works.
+- DAW mode on the SECOND port (`MIDIIN2`/`MIDIOUT2` on Windows). Entering it
+  lands on **Custom 1** unless DAW Control is selected (`B6 1E 02`), as on the XL 3.
+- Page 106/107, Track 103/102, Shift `B6 3F`, the 8 buttons CC 37-44: as on the
+  XL 3. Encoders CC 13-28 (relative 77-92), clockwise counting up. No faders, no
+  bottom row, no Record or Play. Mode sends nothing.
+- **Function is CC 66, and its press alone did not change the mode** on the
+  device tried. So the surface switches it (`FUNCTION_WAIT_MS` after the press,
+  only if no mode report arrived): a firmware that switches by itself is left to
+  it. Switching resends everything, since what the device kept is unknown.
+- The screen takes the XL 3's arrangements unchanged: names (35h), per-encoder
+  readings (config 62h), the pop-up (36h, ~10 s with the device's timeout of
+  9.9 s). A line holds about 16 characters, or 13 `W`.
+- Encoder, Page and Track LEDs take RGB. **The 8 button LEDs took neither RGB nor
+  a palette colour** and stayed blue; the surface still writes them, harmlessly,
+  until someone finds out how.
+- Touch events: none.
+
+Own files, as the XL 3's: `lc3_cable` and `lc3_knob_scale`. The log prefix is
+`lc3:`. `tests/host/test_lc3_surface.sh` runs it against an emulated LC3 built
+from these measurements.
